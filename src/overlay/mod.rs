@@ -162,10 +162,39 @@ pub struct OverlaySession {
     pub edit: Option<edit::EditSession>,
     /// Scene backbuffer (created once the window exists).
     pub buf: Option<Backbuf>,
+    /// [`Self::dim`] pre-rasterised at client size. Every selecting-phase
+    /// paint then presents the backdrop with a single fast `BitBlt` from a
+    /// DIB section instead of a `StretchDIBits` that re-reads the whole
+    /// frame from RAM — that re-read is what made keyboard nudges stutter
+    /// on large selections.
+    pub dim_buf: Option<Backbuf>,
+    /// Same for the crisp captured frame shown inside the selection.
+    pub crisp_buf: Option<Backbuf>,
 }
 
 fn full_rect(vs: &VirtualScreen) -> IRect {
     IRect::new(vs.x, vs.y, vs.w, vs.h)
+}
+
+/// Pre-rasterise the dim backdrop and the crisp frame into two DIB sections
+/// at client size, so selecting-phase paints present them with fast
+/// `BitBlt`s (see [`OverlaySession::dim_buf`]). Either buffer may be `None`
+/// when creation fails; `compose` then falls back to stretching from RAM.
+fn cache_frame_layers(
+    frame: &Frame,
+    dim: &[u8],
+    w: i32,
+    h: i32,
+) -> (Option<Backbuf>, Option<Backbuf>) {
+    let mut dim_buf = Backbuf::new(w, h);
+    if let Some(b) = dim_buf.as_mut() {
+        unsafe { blit(b.dc(), dim, frame.w as i32, frame.h as i32, 0, 0, w, h) };
+    }
+    let mut crisp_buf = Backbuf::new(w, h);
+    if let Some(b) = crisp_buf.as_mut() {
+        unsafe { blit(b.dc(), &frame.px, frame.w as i32, frame.h as i32, 0, 0, w, h) };
+    }
+    (dim_buf, crisp_buf)
 }
 
 /// One veil lookup table: `LUT[x] = (x * KEEP + bg * MIX) / 100`.
@@ -453,6 +482,8 @@ pub fn open(app: &'static App) -> Result<HWND> {
         phase: Phase::Selecting,
         edit: None,
         buf: None,
+        dim_buf: None,
+        crisp_buf: None,
     };
     app.overlay.replace(Some(session));
 
@@ -482,6 +513,9 @@ pub fn open(app: &'static App) -> Result<HWND> {
         s.hwnd = hwnd;
         let (w, h) = (s.vs.w, s.vs.h);
         s.buf = Backbuf::new(w, h);
+        let (d, c) = cache_frame_layers(&s.frame, &s.dim, w, h);
+        s.dim_buf = d;
+        s.crisp_buf = c;
     }
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -982,6 +1016,9 @@ fn restart(app: &'static App, hwnd: HWND) {
                     // The virtual screen may have changed size while the
                     // overlay was open: size the backbuffer to the new one.
                     s.buf = Backbuf::new(vs.w, vs.h);
+                    let (d, c) = cache_frame_layers(&s.frame, &s.dim, vs.w, vs.h);
+                    s.dim_buf = d;
+                    s.crisp_buf = c;
                 }
             }
             unsafe {
@@ -1191,16 +1228,33 @@ unsafe fn compose(
 ) {
     // Dimmed backdrop (both phases keep the captured desktop as context).
     if !s.dim.is_empty() {
-        blit(
-            hdc,
-            &s.dim,
-            s.frame.w as i32,
-            s.frame.h as i32,
-            0,
-            0,
-            cw,
-            ch,
-        );
+        if cw == s.vs.w && ch == s.vs.h {
+            if let Some(db) = s.dim_buf.as_ref() {
+                let _ = BitBlt(hdc, 0, 0, cw, ch, Some(db.dc()), 0, 0, SRCCOPY);
+            } else {
+                blit(
+                    hdc,
+                    &s.dim,
+                    s.frame.w as i32,
+                    s.frame.h as i32,
+                    0,
+                    0,
+                    cw,
+                    ch,
+                );
+            }
+        } else {
+            blit(
+                hdc,
+                &s.dim,
+                s.frame.w as i32,
+                s.frame.h as i32,
+                0,
+                0,
+                cw,
+                ch,
+            );
+        }
     }
     if s.phase == Phase::Editing {
         edit::compose(s, hdc, f_ui, f_small);
@@ -1211,20 +1265,38 @@ unsafe fn compose(
     if !c.is_empty() {
         let saved = SaveDC(hdc);
         let _ = IntersectClipRect(hdc, c.x, c.y, c.x + c.w, c.y + c.h);
-        if (cw - s.frame.w as i32).abs() > 1 {
-            let _ = SetStretchBltMode(hdc, HALFTONE);
-            let _ = SetBrushOrgEx(hdc, 0, 0, None);
+        if cw == s.vs.w && ch == s.vs.h {
+            // Cached DIB section: 1:1 fast path, no per-paint RAM re-read.
+            if let Some(cb) = s.crisp_buf.as_ref() {
+                let _ = BitBlt(hdc, 0, 0, cw, ch, Some(cb.dc()), 0, 0, SRCCOPY);
+            } else {
+                blit(
+                    hdc,
+                    &s.frame.px,
+                    s.frame.w as i32,
+                    s.frame.h as i32,
+                    0,
+                    0,
+                    cw,
+                    ch,
+                );
+            }
+        } else {
+            if (cw - s.frame.w as i32).abs() > 1 {
+                let _ = SetStretchBltMode(hdc, HALFTONE);
+                let _ = SetBrushOrgEx(hdc, 0, 0, None);
+            }
+            blit(
+                hdc,
+                &s.frame.px,
+                s.frame.w as i32,
+                s.frame.h as i32,
+                0,
+                0,
+                cw,
+                ch,
+            );
         }
-        blit(
-            hdc,
-            &s.frame.px,
-            s.frame.w as i32,
-            s.frame.h as i32,
-            0,
-            0,
-            cw,
-            ch,
-        );
         let _ = RestoreDC(hdc, saved);
 
         // Border: 1px near-black outside + a crisp 2px accent inside.
