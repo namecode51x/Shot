@@ -59,7 +59,8 @@ mod linux_tests {
     use super::*;
     use crate::platform::x11_logic::{SessEvent, to_session};
     use x11rb::protocol::xproto::{
-        ButtonPressEvent, ExposeEvent, KeyPressEvent, Motion, MotionNotifyEvent,
+        ButtonPressEvent, ButtonReleaseEvent, ExposeEvent, KeyPressEvent, Motion,
+        MotionNotifyEvent,
     };
 
     fn press(detail: u8, rx: i16, ry: i16, ex: i16, ey: i16) -> ButtonPressEvent {
@@ -132,10 +133,24 @@ mod linux_tests {
 
     #[test]
     fn release_maps_fields() {
-        let mut ev = Event::ButtonPress(press(1, 7, 8, 0, 0));
-        if let Event::ButtonPress(ref mut b) = ev {
-            b.response_type = 5;
-        }
+        // A release arrives as its own protocol event variant; mutating
+        // `response_type` on a `ButtonPress` value would not change which
+        // match arm `extract` takes.
+        let ev = Event::ButtonRelease(ButtonReleaseEvent {
+            response_type: 5,
+            detail: 1,
+            sequence: 0,
+            time: 0,
+            root: 1,
+            event: 1,
+            child: 0,
+            root_x: 7,
+            root_y: 8,
+            event_x: 0,
+            event_y: 0,
+            state: 0u16.into(),
+            same_screen: true,
+        });
         assert_eq!(
             extract(&ev),
             Some(RawEvent {

@@ -31,6 +31,29 @@ impl Drop for ClipGuard {
     }
 }
 
+/// Open the clipboard with a short retry. The clipboard is a shared global
+/// resource another process can hold for a few milliseconds at any moment
+/// (clipboard managers do this routinely), so a single `OpenClipboard` call
+/// fails sporadically even though nothing is wrong. Five attempts spread
+/// over ~40 ms covers that contention without ever blocking the UI thread
+/// noticeably; the last error is reported if every attempt fails.
+fn open_clipboard(hwnd: Option<windows::Win32::Foundation::HWND>) -> Result<()> {
+    let mut last: Option<windows::core::Error> = None;
+    for attempt in 0..5 {
+        match unsafe { OpenClipboard(hwnd) } {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                if attempt + 1 < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+    }
+    let e = last.expect("at least one OpenClipboard attempt was made");
+    Err(Error::Win32(e).with_context("OpenClipboard"))
+}
+
 fn set_block(format: u32, bytes: &[u8]) -> Result<()> {
     let mut mem = GlobalMem::alloc(bytes.len())
         .ok_or_else(|| Error::msg("GlobalAlloc failed for clipboard data"))?;
@@ -49,9 +72,18 @@ fn set_block(format: u32, bytes: &[u8]) -> Result<()> {
 /// Copy `image` (already flattened and redacted) to the clipboard.
 pub fn copy_image(hwnd: Option<windows::Win32::Foundation::HWND>, image: &Frame) -> Result<()> {
     let dib = build_dib(image)?;
-    unsafe {
-        OpenClipboard(hwnd).map_err(|e| Error::Win32(e).with_context("OpenClipboard"))?;
-    }
+    // The PNG twin and its format id are prepared *before* the clipboard is
+    // opened: encoding takes tens of milliseconds on a large capture, and
+    // doing it while holding the shared clipboard open would stall every
+    // other app (and the tray balloon) for that time.
+    let png = encode_png_bytes(image).ok();
+    let png_format = if png.is_some() {
+        png_clipboard_format().ok()
+    } else {
+        None
+    };
+
+    open_clipboard(hwnd)?;
     let _guard = ClipGuard;
     unsafe {
         EmptyClipboard().map_err(|e| Error::Win32(e).with_context("EmptyClipboard"))?;
@@ -60,10 +92,8 @@ pub fn copy_image(hwnd: Option<windows::Win32::Foundation::HWND>, image: &Frame)
 
     // Best effort: PNG keeps transparency; apps that do not know the format
     // still have CF_DIB above.
-    if let Ok(bytes) = encode_png_bytes(image) {
-        if let Ok(fmt) = png_clipboard_format() {
-            let _ = set_block(fmt, &bytes);
-        }
+    if let (Some(bytes), Some(fmt)) = (png, png_format) {
+        let _ = set_block(fmt, &bytes);
     }
     Ok(())
 }
@@ -80,9 +110,7 @@ pub fn copy_text(hwnd: Option<windows::Win32::Foundation::HWND>, text: &str) -> 
     if !mem.write(unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, bytes_len) }) {
         return Err(Error::msg("could not write clipboard text"));
     }
-    unsafe {
-        OpenClipboard(hwnd).map_err(|e| Error::Win32(e).with_context("OpenClipboard"))?;
-    }
+    open_clipboard(hwnd)?;
     let _guard = ClipGuard;
     unsafe {
         EmptyClipboard().map_err(|e| Error::Win32(e).with_context("EmptyClipboard"))?;
