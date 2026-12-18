@@ -98,6 +98,10 @@ pub struct Backbuf {
     prev: HGDIOBJ,
     w: i32,
     h: i32,
+    /// Bits of the DIB section (BGRA, top-down), valid for the lifetime of
+    /// `bmp`. Lets producers write pixels directly instead of blitting from
+    /// an intermediate buffer.
+    bits: *mut u8,
 }
 
 impl Backbuf {
@@ -124,6 +128,7 @@ impl Backbuf {
                 prev,
                 w,
                 h,
+                bits: bits as *mut u8,
             })
         }
     }
@@ -134,6 +139,15 @@ impl Backbuf {
 
     pub fn size(&self) -> (i32, i32) {
         (self.w, self.h)
+    }
+
+    /// Writable bits of the DIB section (`w * h * 4` bytes, BGRA top-down).
+    ///
+    /// # Safety
+    /// The pointer is valid until the `Backbuf` is dropped; the caller must
+    /// not write out of bounds and must not use it after drop.
+    pub fn bits(&self) -> *mut u8 {
+        self.bits
     }
 }
 
@@ -178,23 +192,55 @@ fn full_rect(vs: &VirtualScreen) -> IRect {
 
 /// Pre-rasterise the dim backdrop and the crisp frame into two DIB sections
 /// at client size, so selecting-phase paints present them with fast
-/// `BitBlt`s (see [`OverlaySession::dim_buf`]). Either buffer may be `None`
-/// when creation fails; `compose` then falls back to stretching from RAM.
-fn cache_frame_layers(
-    frame: &Frame,
-    dim: &[u8],
-    w: i32,
-    h: i32,
-) -> (Option<Backbuf>, Option<Backbuf>) {
+/// `BitBlt`s (see [`OverlaySession::dim_buf`]). The veil is written straight
+/// into the DIB bits — one pass, no intermediate allocation. Returns the two
+/// buffers plus the veil `Vec` for the no-DIB fallback (empty when the
+/// buffer exists, so the fallback never keeps a redundant 9 MB copy).
+fn build_layers(frame: &Frame, w: i32, h: i32) -> (Option<Backbuf>, Option<Backbuf>, Vec<u8>) {
     let mut dim_buf = Backbuf::new(w, h);
-    if let Some(b) = dim_buf.as_mut() {
-        unsafe { blit(b.dc(), dim, frame.w as i32, frame.h as i32, 0, 0, w, h) };
-    }
+    let dim = if frame.w as i32 == w && frame.h as i32 == h {
+        match dim_buf.as_ref() {
+            Some(b) => {
+                unsafe { write_dim_into(b.bits(), frame) };
+                Vec::new()
+            }
+            None => dim_frame(frame),
+        }
+    } else {
+        // Size mismatch (no known path): blend into a Vec and stretch it in.
+        let v = dim_frame(frame);
+        if let Some(b) = dim_buf.as_mut() {
+            unsafe { blit(b.dc(), &v, frame.w as i32, frame.h as i32, 0, 0, w, h) };
+        }
+        v
+    };
     let mut crisp_buf = Backbuf::new(w, h);
     if let Some(b) = crisp_buf.as_mut() {
         unsafe { blit(b.dc(), &frame.px, frame.w as i32, frame.h as i32, 0, 0, w, h) };
     }
-    (dim_buf, crisp_buf)
+    (dim_buf, crisp_buf, dim)
+}
+
+/// LUT dim pass writing straight into a DIB section's bits (BGRA, top-down,
+/// same layout as [`Frame::px`]): one pass over the frame, no intermediate
+/// allocation or copy.
+///
+/// # Safety
+/// `bits` must point to `frame.px.len()` writable bytes laid out like
+/// `frame.px`, and stay valid for the whole call.
+unsafe fn write_dim_into(bits: *mut u8, frame: &Frame) {
+    static LUT_B: [u8; 256] = veil_lut(theme::BG.2);
+    static LUT_G: [u8; 256] = veil_lut(theme::BG.1);
+    static LUT_R: [u8; 256] = veil_lut(theme::BG.0);
+    let dst = std::slice::from_raw_parts_mut(bits, frame.px.len());
+    let (d, _) = dst.as_chunks_mut::<4>();
+    let (s, _) = frame.px.as_chunks::<4>();
+    for (dc, sc) in d.iter_mut().zip(s) {
+        dc[0] = LUT_B[sc[0] as usize];
+        dc[1] = LUT_G[sc[1] as usize];
+        dc[2] = LUT_R[sc[2] as usize];
+        dc[3] = 255;
+    }
 }
 
 /// One veil lookup table: `LUT[x] = (x * KEEP + bg * MIX) / 100`.
@@ -214,8 +260,9 @@ const fn veil_lut(bg: u8) -> [u8; 256] {
 
 /// Uniform near-black veil: blend each pixel toward [`theme::BG`] keeping
 /// [`theme::VEIL_KEEP_PCT`] of it (alpha forced opaque; SRCCOPY ignores it).
-/// One O(n) pass per session open/restart — same cost class as the old
-/// `>>= 1` half-brightness dim, but LUT-driven (no mul/div per pixel).
+/// LUT-driven (three table lookups per pixel). Only the no-DIB fallback
+/// path uses this `Vec` form today; [`build_layers`] writes the same
+/// transform straight into the DIB section.
 fn dim_frame(frame: &Frame) -> Vec<u8> {
     // BG is (r, g, b); frame bytes are BGRA.
     static LUT_B: [u8; 256] = veil_lut(theme::BG.2);
@@ -513,9 +560,10 @@ pub fn open(app: &'static App) -> Result<HWND> {
         s.hwnd = hwnd;
         let (w, h) = (s.vs.w, s.vs.h);
         s.buf = Backbuf::new(w, h);
-        let (d, c) = cache_frame_layers(&s.frame, &s.dim, w, h);
+        let (d, c, dim) = build_layers(&s.frame, w, h);
         s.dim_buf = d;
         s.crisp_buf = c;
+        s.dim = dim;
     }
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1016,9 +1064,10 @@ fn restart(app: &'static App, hwnd: HWND) {
                     // The virtual screen may have changed size while the
                     // overlay was open: size the backbuffer to the new one.
                     s.buf = Backbuf::new(vs.w, vs.h);
-                    let (d, c) = cache_frame_layers(&s.frame, &s.dim, vs.w, vs.h);
+                    let (d, c, dim) = build_layers(&s.frame, vs.w, vs.h);
                     s.dim_buf = d;
                     s.crisp_buf = c;
+                    s.dim = dim;
                 }
             }
             unsafe {

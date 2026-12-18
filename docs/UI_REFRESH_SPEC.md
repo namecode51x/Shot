@@ -9,7 +9,7 @@ accessibility names. Design tokens live in one module: `src/theme.rs`.
 
 | Surface | Where | Current look |
 |---|---|---|
-| Capture overlay — veil | `overlay/mod.rs` `dim_frame` | half-brightness multiply of the frozen frame |
+| Capture overlay — veil | `overlay/mod.rs` `build_layers` | LUT blend of the frozen frame toward BG (see VEIL_KEEP) |
 | Selection frame + handles | `overlay/mod.rs` `compose` | 1 px black outer + 1 px teal accent, eight 8×8 accent squares |
 | Selection hint strip | `overlay/mod.rs` `compose` | 48 px `BG_ALT` box, two centered lines, bottom center |
 | Size chip (selecting) | — | **missing** (dimensions shown only in the editing status chip) |
@@ -58,7 +58,7 @@ also given as hex RGB for review.
 | `WARN` | `#E7B14C` | warning status only |
 | `ERROR` | `#E56A6A` | error status / destructive only |
 | `SEL_OUTLINE` | `#05070A` | near-black under the selection outline |
-| `VEIL_KEEP` | 40 % | frozen-frame pixel share kept outside the selection; the rest blends toward `BG` (uniform near-black veil) |
+| `VEIL_KEEP` | 62 % | frozen-frame pixel share kept outside the selection; the rest blends toward `BG` (uniform near-black veil) |
 
 ### Type
 
@@ -104,7 +104,7 @@ also given as hex RGB for review.
 
 ### Capture overlay (Phase 2)
 
-- **Veil**: `dim_frame` blends toward `BG` keeping 40 % of each pixel
+- **Veil**: `dim_frame` blends toward `BG` keeping 62 % of each pixel
   (one O(n) pass at open/restart only — same cost class as today's `>>=1`).
 - **Selection**: `SEL_OUTLINE` 1 px outer + 2 px `ACCENT` inner line. Handles:
   corner handles 8×8 `ACCENT` with `SEL_OUTLINE` edge; edge handles compact

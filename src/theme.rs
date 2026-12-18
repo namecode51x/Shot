@@ -205,7 +205,7 @@ pub const SELECT_CHIP_GAP: i32 = 6;
 
 /// Percentage of each frozen-frame pixel kept outside the selection
 /// (the rest blends toward [`BG`]) for a uniform near-black veil.
-pub const VEIL_KEEP_PCT: u8 = 40;
+pub const VEIL_KEEP_PCT: u8 = 62;
 
 // ---------------------------------------------------------------------------
 // Tests
