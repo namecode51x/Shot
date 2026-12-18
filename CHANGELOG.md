@@ -4,6 +4,25 @@ All notable changes to NameShot are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning is MAJOR.MINOR.PATCH.
 
+## [0.1.2] — 2026-12-18
+
+### Changed
+- **Lighter, cleaner veil.** The dim layer outside the selection keeps 62 %
+  of the captured pixels (was 40 %), blending toward the same near-black
+  `BG`: the screen context stays readable and the overlay feels less heavy,
+  while the selection still pops.
+- **Faster session open.** The veil is written straight into the cached DIB
+  section's bits (one pass over the frame, no intermediate allocation, no
+  extra full-screen copy). The fallback veil `Vec` is no longer kept around
+  when the DIB cache exists, so a capture session holds one full-screen
+  buffer less.
+
+### Verified
+- Idle behaviour is unchanged and already optimal: no timers, no polling, no
+  sockets — the message loop blocks in `GetMessage`, so background CPU is
+  zero and all session buffers (frame, veil, DIB caches) are freed when the
+  session closes.
+
 ## [0.1.1] — 2026-12-18
 
 ### Fixed
