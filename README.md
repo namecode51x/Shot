@@ -54,6 +54,17 @@ A local-first, lightweight screenshot utility for Windows 10/11 (x64). Press one
 
 ## Getting started
 
+### Download
+
+The latest test builds are versioned in [`dist/`](dist/) and tagged in the repository:
+
+- **Standalone exe** — [`dist/NameShot-0.1.1-win-x64.exe`](dist/NameShot-0.1.1-win-x64.exe) (+ [`.sha256`](dist/NameShot-0.1.1-win-x64.exe.sha256)): single file, run it directly.
+- **Portable zip** — [`dist/NameShot-0.1.1-win-x64-20261218_005200.zip`](dist/NameShot-0.1.1-win-x64-20261218_005200.zip) (+ [`.sha256`](dist/NameShot-0.1.1-win-x64-20261218_005200.zip.sha256)): exe + README + docs.
+- GitHub tags: `v0.1.1` (current), `v0.1.0`. See [`CHANGELOG.md`](CHANGELOG.md) for what each version fixes.
+
+Verify a download against its `.sha256` (`certutil -hashfile <file> SHA256` on Windows).
+The exe is not code-signed, so SmartScreen may warn on first run (*More info ▸ Run anyway*).
+
 ### Release packages
 
 Built with `scripts\make-release.ps1`, found in `dist/`:
